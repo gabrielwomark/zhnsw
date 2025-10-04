@@ -4,10 +4,10 @@
 
 const std = @import("std");
 
-const lib = @import("hnsw_lib");
-const Vector = lib.node.Vector;
-const HNSW = lib.node.HNSW;
-const HNSWConfig = lib.node.HNSWConfig;
+const lib = @import("hnsw_lib").hnsw;
+const Vector = lib.Vector;
+const HNSW = lib.HNSW;
+const HNSWConfig = lib.HNSWConfig;
 
 /// The structure of a single JSON line.
 const Record = struct {
