@@ -11,6 +11,24 @@ const HNSWConfig = hnsw.HNSWConfig;
 const HNSW = hnsw.HNSW;
 const HNSWError = hnsw.HNSWError;
 
+pub fn buildTestIndex(allocator: std.mem.Allocator) !HNSW {
+    const config = HNSWConfig{
+        .dimension = 2,
+        .ef_construction = 32,
+        .M = 10,
+    };
+    var hnsw_graph = try HNSW.init(config);
+    var data: [3][2]f32 = .{
+        .{ 0.4, 0.6 },
+        .{ 0.9, 0.9 },
+        .{ 0.5, 0.5 },
+    };
+    for (&data) |vector| {
+        try hnsw_graph.insert(vector[0..], allocator);
+    }
+    return hnsw_graph;
+}
+
 test "slice vector" {
     const allocator = std.testing.allocator;
     const x = [_]f32{ 1, 2, 3, 4, 5 };
@@ -42,6 +60,7 @@ test "result queue correct order" {
     try results.add(.{ .node_id = 1, .distance = 0.01 });
     try results.add(.{ .node_id = 2, .distance = 0.03 });
     try results.add(.{ .node_id = 3, .distance = 0.05 });
+    try std.testing.expectEqual(@as(usize, 3), results.items[0].node_id);
     const popped = results.remove();
     try std.testing.expectEqual(@as(usize, 3), popped.node_id);
 }
@@ -61,24 +80,20 @@ test "insert incorrect dimension" {
     try std.testing.expectError(HNSWError.BadVectorDimension, should_error);
 }
 
-test "entry point" {
+test "search" {
     const allocator = std.testing.allocator;
-    const config = HNSWConfig{
-        .dimension = 2,
-        .ef_construction = 32,
-        .M = 10,
-    };
-    var hnsw_graph = try HNSW.init(config);
+    var hnsw_graph = try buildTestIndex(allocator);
     defer hnsw_graph.deinit(allocator);
+    var query_slice: []f32 = try allocator.alloc(f32, 2);
+    query_slice[0] = 0.51;
+    query_slice[1] = 0.51;
+    defer allocator.free(query_slice);
 
-    var data: [3][2]f32 = .{
-        .{ 0.5, 0.5 },
-        .{ 0.4, 0.6 },
-        .{ 0.9, 0.9 },
-        // .{ 0.1, 0.1 },
-        // .{ 0.3, 0.3 },
-    };
-    for (&data) |vector| {
-        try hnsw_graph.insert(vector[0..], allocator);
-    }
+    var search_results = try hnsw_graph.search(query_slice, 2, 2, allocator);
+    defer search_results.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), search_results.node_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 2), search_results.vectors.items.len);
+
+    try std.testing.expectEqual(@as(usize, 2), search_results.node_ids.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), search_results.node_ids.items[1]);
 }

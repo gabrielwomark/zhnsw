@@ -15,6 +15,16 @@ const QueueEntry = struct {
     distance: f32,
 };
 
+pub const SearchResults = struct {
+    node_ids: std.ArrayList(usize),
+    vectors: std.ArrayList(Vector),
+
+    pub fn deinit(self: *SearchResults, allocator: Allocator) void {
+        self.node_ids.deinit(allocator);
+        self.vectors.deinit(allocator);
+    }
+};
+
 fn closestEntry(_: void, a: QueueEntry, b: QueueEntry) Order {
     return std.math.order(a.distance, b.distance);
 }
@@ -69,6 +79,7 @@ pub const HNSW = struct {
 
     fn greedySearchLayer(self: *const HNSW, vector: Vector, ep: usize, layer: usize) usize {
         var current: usize = ep;
+
         var current_dist: f32 = vector.l2squared(self.nodes.items[ep].vector);
         while (true) {
             var improved: bool = false;
@@ -92,16 +103,17 @@ pub const HNSW = struct {
         return current;
     }
 
-    fn searchLayer(self: *const HNSW, allocator: Allocator, current: usize, ep: usize, vector: Vector, layer: usize) !ResultQueue {
+    fn searchLayer(self: *const HNSW, allocator: Allocator, ep: usize, query_vector: Vector, layer: usize, ef: usize) !ResultQueue {
         var candidates: CandidateQueue = CandidateQueue.init(allocator, {});
         var results: ResultQueue = ResultQueue.init(allocator, {});
         var visited: std.DynamicBitSet = try std.DynamicBitSet.initEmpty(allocator, 1064 * 1064);
 
-        const current_vector = self.nodes.items[current].vector;
+        const current_vector = query_vector;
         const ep_vector = self.nodes.items[ep].vector;
         const start_dist = current_vector.l2squared(ep_vector);
         try candidates.add(.{ .distance = start_dist, .node_id = ep });
         try results.add(.{ .distance = start_dist, .node_id = ep });
+        visited.set(ep);
 
         defer candidates.deinit();
         defer visited.deinit();
@@ -126,13 +138,13 @@ pub const HNSW = struct {
                 visited.set(neighbor);
 
                 const neighbor_vector = self.nodes.items[neighbor].vector;
-                const neighbor_dist = vector.l2squared(neighbor_vector);
-                if ((results.count() < self.config.ef_construction) or (neighbor_dist < furthest_reult.distance)) {
+                const neighbor_dist = query_vector.l2squared(neighbor_vector);
+                if ((results.count() < ef) or (neighbor_dist < furthest_reult.distance)) {
                     try candidates.add(.{ .distance = neighbor_dist, .node_id = neighbor });
                     try results.add(.{ .distance = neighbor_dist, .node_id = neighbor });
 
                     // We found something better than our worst result.
-                    if (results.count() > self.config.ef_construction) {
+                    if (results.count() > ef) {
                         _ = results.remove();
                     }
                 }
@@ -179,7 +191,7 @@ pub const HNSW = struct {
         const L = nodelib.randomLayer(P);
         const node = try Node.fromSlice(vector, L, self.config.M, allocator);
         try self.nodes.append(allocator, node);
-
+        const curr_node_id = self.nodes.items.len - 1;
         if (self.entry_point == null) {
             self.entry_point = 0;
             self.max_level = node.max_layer;
@@ -192,16 +204,14 @@ pub const HNSW = struct {
             layer_ep = self.greedySearchLayer(node.vector, layer_ep, curr_layer);
         }
 
-        const curr_node_id = self.nodes.items.len - 1;
         curr_layer = @min(L, self.max_level);
         var curr_layer_i: isize = @intCast(curr_layer);
         while (curr_layer_i >= 0) : (curr_layer_i -= 1) {
             const layer_idx: usize = @intCast(curr_layer_i);
-            var candidates = try self.searchLayer(allocator, curr_node_id, layer_ep, node.vector, layer_idx);
+            var candidates = try self.searchLayer(allocator, layer_ep, node.vector, layer_idx, self.config.ef_construction);
             defer candidates.deinit();
             var neighbors = try self.selectNeighbors(candidates, self.config.M, allocator);
             defer neighbors.deinit(allocator);
-            // std.debug.print("neighbors length {} layer idx {}\n", .{ neighbors.items.len, layer_idx });
             for (neighbors.items) |neighbor_id| {
                 try self.connectNode(curr_node_id, neighbor_id, layer_idx, allocator);
             }
@@ -213,15 +223,54 @@ pub const HNSW = struct {
         }
     }
 
+    // search
+    // SearchResults fields must be freed by user
+    pub fn search(self: *const HNSW, slice: []f32, k: usize, ef_search: usize, allocator: Allocator) !SearchResults {
+        var results: SearchResults = .{
+            .node_ids = std.ArrayList(usize).empty,
+            .vectors = std.ArrayList(Vector).empty,
+        };
+
+        if (slice.len != self.config.dimension) {
+            return HNSWError.BadVectorDimension;
+        }
+
+        if (self.entry_point == null) {
+            return results;
+        }
+
+        const vector: Vector = try veclib.fromF32Slice(allocator, slice);
+        defer vector.deinit(allocator);
+        var curr_layer = self.max_level;
+        var layer_ep = self.entry_point.?;
+        while (curr_layer > 0) : (curr_layer -= 1) {
+            layer_ep = self.greedySearchLayer(vector, layer_ep, curr_layer);
+        }
+
+        // candidates is sorted by descending distance
+        var candidates = try self.searchLayer(allocator, layer_ep, vector, curr_layer, ef_search);
+        defer candidates.deinit();
+
+        var i: usize = candidates.count();
+        const minimum = ef_search - @min(k, ef_search);
+        while (i > minimum) : (i -= 1) {
+            const idx = i - 1;
+            const candidate = candidates.items[idx];
+            const candidate_id = candidate.node_id;
+            const candidate_vector = self.nodes.items[candidate_id].vector;
+            try results.node_ids.append(allocator, candidate_id);
+            try results.vectors.append(allocator, candidate_vector);
+        }
+        return results;
+    }
+
     pub fn exportDot(self: *const HNSW, writer: anytype) !void {
         try writer.print("graph HNSW {{\n", .{});
         for (self.nodes.items, 0..) |node, id| {
-            std.debug.print("node id {}\n", .{id});
             try writer.print("  {d} [label=\"{d}\"]", .{ id, id });
             for (node.layers.items) |layer| {
                 for (layer.items) |nbr| {
                     if (nbr > id) {
-                        std.debug.print("node id {}, nbr id{}\n", .{ id, nbr });
                         try writer.print("  {} -- {};\n", .{ id, nbr });
                     }
                 }
