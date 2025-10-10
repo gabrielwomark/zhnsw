@@ -16,18 +16,19 @@ const Record = struct {
 };
 
 pub fn main() !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
+    var gpa = std.heap.GeneralPurposeAllocator(.{ .safety = true }){};
+    const gpa_allocator = gpa.allocator();
+    const allocator = gpa_allocator;
+    defer {
+        if (gpa.deinit() == .leak) std.debug.print("Memory leak detected\n", .{});
+    }
 
-    const allocator = arena.allocator();
-
-    // HNSW setup removed for clarity, but you can re-enable it.
     const config = HNSWConfig{
         .dimension = 50,
         .ef_construction = 100,
         .M = 16,
     };
-    var hnsw_graph = try HNSW.init(config);
+    var hnsw_graph = HNSW.init(config);
     defer hnsw_graph.deinit(allocator);
 
     const file = try std.fs.cwd().openFile("glove_data.txt", .{ .mode = .read_only });
@@ -35,11 +36,11 @@ pub fn main() !void {
 
     // In Zig 0.15, the buffer is part of the reader type.
     // The size of the buffer is a compile-time constant, so we define it here.
-    var buffer: [4096]u8 = [_]u8{0} ** 4096;
+    var buffer: [1024]u8 = [_]u8{0} ** 1024;
     var file_reader = file.reader(&buffer);
     const reader = &file_reader.interface;
 
-    var jbuf: [4096]u8 = [_]u8{0} ** 4096;
+    var jbuf: [1024]u8 = [_]u8{0} ** 1024;
     var json_buffer = std.heap.FixedBufferAllocator.init(&jbuf);
 
     var i: f32 = 0.0;
@@ -68,4 +69,5 @@ pub fn main() !void {
             return err;
         }
     }
+    try hnsw_graph.save(std.fs.cwd(), "glove.hnsw");
 }

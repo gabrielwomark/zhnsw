@@ -1,9 +1,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Order = std.math.Order;
-const Layer = std.ArrayList(usize);
 const vec = @import("vector.zig");
 const Vector = vec.Vector;
+
+pub const Layer = std.ArrayList(usize);
 
 var prng = std.Random.DefaultPrng.init(12345);
 

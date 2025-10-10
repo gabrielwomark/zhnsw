@@ -1,6 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const SIMD_SIZE = 4;
+const SIMD_SIZE = 8;
 
 pub fn fromF32Slice(allocator: Allocator, slice: []const f32) !Vector {
     var sv = try allocator.create(SliceVector(f32));
@@ -14,6 +14,7 @@ pub const Vector = struct {
     l2squaredFn: *const fn (this: *const anyopaque, other: *const anyopaque) f32,
     deinitFn: *const fn (this: *anyopaque, allocator: Allocator) void,
     lengthFn: *const fn (this: *const anyopaque) usize,
+    sliceFn: ?*const fn (this: *const anyopaque) []f32 = null,
 
     pub fn init(ptr: anytype) Vector {
         const T = @TypeOf(ptr);
@@ -41,6 +42,11 @@ pub const Vector = struct {
                 const self: T = @ptrCast(@alignCast(@constCast(this_ptr)));
                 ptr_info.pointer.child.deinit(self, allocator);
             }
+
+            pub fn slice(this_ptr: *const anyopaque) []f32 {
+                const self: T = @ptrCast(@alignCast(@constCast(this_ptr)));
+                return ptr_info.pointer.child.toSlice(self);
+            }
         };
 
         return Vector{
@@ -49,6 +55,7 @@ pub const Vector = struct {
             .l2squaredFn = gen.l2squared,
             .deinitFn = gen.deinit,
             .lengthFn = gen.length,
+            .sliceFn = if (@hasDecl(ptr_info.pointer.child, "toSlice")) gen.slice else null,
         };
     }
 
@@ -62,6 +69,13 @@ pub const Vector = struct {
 
     pub fn length(self: Vector) usize {
         return self.lengthFn(self.ptr);
+    }
+
+    pub fn slice(self: Vector) ?[]const f32 {
+        if (self.sliceFn) |f| {
+            return f(self.ptr);
+        }
+        return null;
     }
 
     pub fn deinit(self: Vector, allocator: Allocator) void {
@@ -121,6 +135,10 @@ pub fn SliceVector(comptime T: type) type {
 
         pub fn vector(self: *@This()) Vector {
             return Vector.init(self);
+        }
+
+        pub fn toSlice(self: *const @This()) []f32 {
+            return self.data;
         }
     };
     return sliceVector;

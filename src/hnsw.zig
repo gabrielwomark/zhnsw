@@ -9,6 +9,19 @@ const NodeList = nodelib.NodeList;
 
 // Probability factor for random layer assignment
 const P = @exp(-1.0);
+const HNSW_HEADER = 0x48534E57;
+const HNSW_VERSION = 1;
+
+const Sorter = struct {
+    vector: veclib.Vector,
+    nodes: nodelib.NodeList,
+};
+
+pub fn lessThan(this: Sorter, a: usize, b: usize) bool {
+    const dist_a = this.vector.l2squared(this.nodes.items[a].vector);
+    const dist_b = this.vector.l2squared(this.nodes.items[b].vector);
+    return dist_a < dist_b;
+}
 
 const QueueEntry = struct {
     node_id: usize,
@@ -35,9 +48,7 @@ fn furthestEntry(_: void, a: QueueEntry, b: QueueEntry) Order {
 
 pub const CandidateQueue = std.PriorityQueue(QueueEntry, void, closestEntry);
 pub const ResultQueue = std.PriorityQueue(QueueEntry, void, furthestEntry);
-pub const HNSWError = error{
-    BadVectorDimension,
-};
+pub const HNSWError = error{ BadVectorDimension, WriteErrorTooManyNeighbors };
 
 pub const HNSWConfig = struct {
     dimension: usize,
@@ -51,7 +62,7 @@ pub const HNSW = struct {
     entry_point: ?usize,
     nodes: NodeList,
 
-    pub fn init(config: HNSWConfig) !HNSW {
+    pub fn init(config: HNSWConfig) HNSW {
         const nodes = NodeList.empty;
         return HNSW{
             .config = config,
@@ -75,6 +86,14 @@ pub const HNSW = struct {
         var layer_b = &node_b.layers.items[layer];
         try layer_a.append(allocator, b);
         try layer_b.append(allocator, a);
+    }
+
+    fn pruneNeighbors(self: *HNSW, layer: *nodelib.Layer, node_id: usize) void {
+        const node_vector = self.nodes.items[node_id].vector;
+        std.sort.block(usize, layer.items, Sorter{ .vector = node_vector, .nodes = self.nodes }, lessThan);
+        if (layer.items.len > self.config.M) {
+            layer.shrinkRetainingCapacity(self.config.M);
+        }
     }
 
     fn greedySearchLayer(self: *const HNSW, vector: Vector, ep: usize, layer: usize) usize {
@@ -214,6 +233,7 @@ pub const HNSW = struct {
             defer neighbors.deinit(allocator);
             for (neighbors.items) |neighbor_id| {
                 try self.connectNode(curr_node_id, neighbor_id, layer_idx, allocator);
+                self.pruneNeighbors(&self.nodes.items[neighbor_id].layers.items[layer_idx], curr_node_id);
             }
         }
 
@@ -262,6 +282,94 @@ pub const HNSW = struct {
             try results.vectors.append(allocator, candidate_vector);
         }
         return results;
+    }
+
+    pub fn save(self: *const HNSW, dir: std.fs.Dir, filename: []const u8) !void {
+        var file = try dir.createFile(filename, .{});
+        defer file.close();
+
+        var buffer: [1024]u8 = undefined;
+        var writer = file.writer(&buffer);
+
+        const endian: std.builtin.Endian = .little;
+
+        // write header
+        try writer.interface.writeInt(u32, HNSW_HEADER, endian);
+        try writer.interface.writeInt(u32, HNSW_VERSION, endian);
+
+        // write config
+        try writer.interface.writeInt(usize, self.config.dimension, endian);
+        try writer.interface.writeInt(usize, self.config.M, endian);
+        try writer.interface.writeInt(usize, self.config.ef_construction, endian);
+        try writer.interface.writeInt(usize, self.nodes.items.len, endian);
+        try writer.interface.writeInt(usize, self.max_level, endian);
+        try writer.interface.writeInt(usize, self.entry_point.?, endian);
+        try writer.interface.flush();
+
+        // write nodes
+        for (self.nodes.items, 0..) |*node, node_index| {
+            try writer.interface.writeInt(usize, node.max_layer, endian);
+            // vector
+            const slice = node.vector.slice().?;
+            try writer.interface.writeSliceEndian(f32, slice, endian);
+
+            // write node neighbors
+            for (node.layers.items, 0..) |*layer, layer_index| {
+                if (layer.items.len > self.config.M) {
+                    std.debug.print("Node {} layer {} has {} neighbors (max {})\n", .{ node_index, layer_index, layer.items.len, self.config.M });
+                    return HNSWError.WriteErrorTooManyNeighbors;
+                }
+                try writer.interface.writeInt(usize, layer.items.len, endian);
+                try writer.interface.writeSliceEndian(usize, layer.items, endian);
+            }
+        }
+        try writer.interface.flush();
+    }
+
+    pub fn load(allocator: Allocator, dir: std.fs.Dir, filename: []const u8) !HNSW {
+        var file = try dir.openFile(filename, .{ .mode = .read_only });
+        defer file.close();
+
+        var buffer: [1024]u8 = undefined;
+        var reader = file.reader(&buffer);
+
+        const endian: std.builtin.Endian = .little;
+        const header = try reader.interface.takeInt(u32, endian);
+        const version = try reader.interface.takeInt(u32, endian);
+        try std.testing.expectEqual(header, HNSW_HEADER);
+        try std.testing.expectEqual(version, HNSW_VERSION);
+
+        const dimension = try reader.interface.takeInt(usize, endian);
+        const M = try reader.interface.takeInt(usize, endian);
+        const ef_construction = try reader.interface.takeInt(usize, endian);
+
+        const config = HNSWConfig{ .dimension = dimension, .M = M, .ef_construction = ef_construction };
+        var hnsw_graph = HNSW.init(config);
+
+        const num_nodes = try reader.interface.takeInt(usize, endian);
+        const max_level = try reader.interface.takeInt(usize, endian);
+        const entry_point = try reader.interface.takeInt(usize, endian);
+        hnsw_graph.max_level = max_level;
+        hnsw_graph.entry_point = entry_point;
+        const vector_buffer: []f32 = try allocator.alloc(f32, dimension);
+        defer allocator.free(vector_buffer);
+
+        const nbr_buffer: []usize = try allocator.alloc(usize, M);
+        defer allocator.free(nbr_buffer);
+
+        for (0..num_nodes) |_| {
+            const max_layer = try reader.interface.takeInt(usize, endian);
+            try reader.interface.readSliceEndian(f32, vector_buffer, endian);
+            const node = try Node.fromSlice(vector_buffer, max_layer, M, allocator);
+            for (node.layers.items) |*layer| {
+                const num_neighbors = try reader.interface.takeInt(usize, endian);
+                try reader.interface.readSliceEndian(usize, nbr_buffer[0..num_neighbors], endian);
+                layer.appendSliceAssumeCapacity(nbr_buffer[0..num_neighbors]);
+            }
+            try hnsw_graph.nodes.append(allocator, node);
+        }
+
+        return hnsw_graph;
     }
 
     pub fn exportDot(self: *const HNSW, writer: anytype) !void {

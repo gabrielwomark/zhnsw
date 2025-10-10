@@ -17,7 +17,7 @@ pub fn buildTestIndex(allocator: std.mem.Allocator) !HNSW {
         .ef_construction = 32,
         .M = 10,
     };
-    var hnsw_graph = try HNSW.init(config);
+    var hnsw_graph = HNSW.init(config);
     var data: [3][2]f32 = .{
         .{ 0.4, 0.6 },
         .{ 0.9, 0.9 },
@@ -72,7 +72,7 @@ test "insert incorrect dimension" {
         .ef_construction = 32,
         .M = 10,
     };
-    var hnsw_graph = try HNSW.init(config);
+    var hnsw_graph = HNSW.init(config);
     defer hnsw_graph.deinit(allocator);
 
     var vector: [3]f32 = .{ 0.0, 0.0, 0.0 };
